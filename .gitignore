@@ -1,0 +1,19 @@
+# pclog 출력 결과에는 방문 기록, 사용자 이름, 설치 경로 같은 개인 정보가 들어 있으니 올리지 않습니다.
+*.txt
+*.csv
+*.log
+output/
+logs/
+
+# 크롬 기록 임시 복사본
+History_*
+chrome_history.py
+
+# 백업
+*.old.ps1
+*.bak
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
