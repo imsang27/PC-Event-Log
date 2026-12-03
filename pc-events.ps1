@@ -15,7 +15,8 @@ param(
     [switch]$Noise,
     [switch]$Web,
     [switch]$Tree,
-    [switch]$Raw
+    [switch]$Raw,
+    [switch]$Timing
 )
 # 주의: PowerShell 변수는 대소문자를 구분하지 않습니다.
 #       $date, $all, $noise, $web, $tree, $raw 같은 이름은 위 옵션과 겹치므로 쓰지 않습니다.
@@ -45,6 +46,8 @@ $NoiseExe = @(
     'git.exe','git-remote-https.exe','git-credential-manager.exe','sh.exe','cmd.exe',
     'StoreDesktopExtension.exe','UserOOBEBroker.exe','FileCoAuth.exe','sdbinst.exe','auditpol.exe','wevtutil.exe'
 )
+$NoiseSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+foreach ($x in $NoiseExe) { [void]$NoiseSet.Add($x) }
 
 # 트리 출발점 이름
 $FriendlyExe = @{
@@ -111,6 +114,7 @@ function Show-Help {
     Write-Host '  프로그램 목록은 $Programs, 잡음 목록은 $NoiseExe 에서 수정합니다.'
     Write-Host '  프로그램 시작/종료는 감사 정책을 켠 이후부터 기록됩니다. (install.ps1 참고)'
     Write-Host '  결과 복사: pclog -Tree | Set-Clipboard   (clip 은 한글이 깨집니다)'
+    Write-Host '  -Timing 을 붙이면 단계별로 걸린 시간을 보여 줍니다.'
 }
 
 function Resolve-Day([string]$t) {
@@ -137,10 +141,35 @@ function Fmt-Duration($ts) {
     return '{0}초' -f $ts.Seconds
 }
 
+$LabelCache = @{}
 function Get-ProgramLabel([string]$path) {
-    foreach ($k in $Programs.Keys) { if ($path -match $k) { return $Programs[$k] } }
-    return $null
+    if ($LabelCache.ContainsKey($path)) { return $LabelCache[$path] }
+    $found = $null
+    foreach ($k in $Programs.Keys) { if ($path -match $k) { $found = $Programs[$k]; break } }
+    $LabelCache[$path] = $found
+    return $found
 }
+
+# 이벤트 로그를 빠르게 읽기: Get-WinEvent 와 달리 이벤트마다 설명 문장을 만들지 않고,
+# 시간 범위도 로그 쪽에서 걸러서 필요한 것만 읽습니다. 오래된 것부터 순서대로 돌려줍니다.
+function Read-EventLog([string]$logName, [string]$condition, $start, $end, [switch]$Newest) {
+    $xp = '*[System[' + $condition
+    if ($start) { $xp += " and TimeCreated[@SystemTime>='" + $start.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ') + "'" }
+    if ($start -and $end) { $xp += " and @SystemTime<'" + $end.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ') + "']" }
+    elseif ($start) { $xp += ']' }
+    $xp += ']]'
+    $q = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery($logName, [System.Diagnostics.Eventing.Reader.PathType]::LogName, $xp)
+    if ($Newest) { $q.ReverseDirection = $true }
+    $list = New-Object System.Collections.Generic.List[object]
+    $reader = New-Object System.Diagnostics.Eventing.Reader.EventLogReader($q)
+    try {
+        while ($null -ne ($ev = $reader.ReadEvent())) { $list.Add($ev); if ($Newest) { break } }
+    } finally { $reader.Dispose() }
+    return ,$list
+}
+
+$Watch = [Diagnostics.Stopwatch]::StartNew()
+function Mark([string]$what) { if ($Timing) { Write-Host ('  [{0,6:N2}초] {1}' -f $Watch.Elapsed.TotalSeconds, $what) -ForegroundColor DarkGray } }
 
 function Name-Of([string]$exe) {
     if (-not $exe) { return 'Windows 커널 (부팅 과정)' }
@@ -166,34 +195,39 @@ function Get-ProcessData($rangeFrom, $rangeTo) {
     $orphans = New-Object System.Collections.Generic.List[object]   # 시작 기록 없이 종료만 있는 것
     $n = 0
     try {
-        $evs = Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4688,4689; StartTime=$rangeFrom.AddDays(-2); EndTime=$rangeTo} -ErrorAction Stop | Sort-Object TimeCreated
+        $evs = Read-EventLog 'Security' '(EventID=4688 or EventID=4689)' $rangeFrom.AddDays(-2) $rangeTo
     } catch {
         $evs = @()
-        if ($_.Exception.Message -notmatch 'No events') { Write-Host "보안 로그를 읽지 못했습니다: $($_.Exception.Message)" -ForegroundColor Yellow }
+        Write-Host "보안 로그를 읽지 못했습니다: $($_.Exception.Message)" -ForegroundColor Yellow
     }
+    Mark "보안 로그 $($evs.Count)건 읽음"
     foreach ($e in $evs) {
+        $props = $e.Properties   # 매번 새로 만들어지므로 한 번만 꺼냄
         if ($e.Id -eq 4688) {
-            $path   = [string]$e.Properties[5].Value
+            $path   = [string]$props[5].Value
             $exe    = [IO.Path]::GetFileName($path)
-            $procId = [uint64]$e.Properties[4].Value
-            $ppath  = if ($e.Properties.Count -gt 13) { [string]$e.Properties[13].Value } else { '' }
+            $procId = [uint64]$props[4].Value
+            $ppath  = if ($props.Count -gt 13) { [string]$props[13].Value } else { '' }
             $pexe   = [IO.Path]::GetFileName($ppath)
             $key    = "$procId|$exe"
             $n++
             $p = [pscustomobject]@{
                 Id = "$key#$n"; Key = $key; ProcId = $procId; Exe = $exe; Path = $path; Label = (Get-ProgramLabel $path)
                 Start = $e.TimeCreated; End = $null; StartEvent = $e; EndEvent = $null
-                ParentKey = "$([uint64]$e.Properties[7].Value)|$pexe"; ParentExe = $pexe
+                ParentKey = "$([uint64]$props[7].Value)|$pexe"; ParentExe = $pexe
                 IsChild = [bool]($ppath -and ($pexe -ieq $exe)); Lost = $false; Orphan = $false
             }
             if (-not $byKey.ContainsKey($key)) { $byKey[$key] = New-Object System.Collections.Generic.List[object] }
             $byKey[$key].Add($p); $list.Add($p)
         } else {
-            $path   = [string]$e.Properties[6].Value
+            $path   = [string]$props[6].Value
             $exe    = [IO.Path]::GetFileName($path)
-            $key    = "$([uint64]$e.Properties[5].Value)|$exe"
+            $key    = "$([uint64]$props[5].Value)|$exe"
             $open = $null
-            if ($byKey.ContainsKey($key)) { $open = $byKey[$key] | Where-Object { -not $_.End -and $_.Start -le $e.TimeCreated } | Select-Object -Last 1 }
+            if ($byKey.ContainsKey($key)) {
+                $cands = $byKey[$key]
+                for ($i = $cands.Count - 1; $i -ge 0; $i--) { if (-not $cands[$i].End -and $cands[$i].Start -le $e.TimeCreated) { $open = $cands[$i]; break } }
+            }
             if ($open) { $open.End = $e.TimeCreated; $open.EndEvent = $e }
             elseif ($e.TimeCreated -ge $rangeFrom) {
                 $orphans.Add([pscustomobject]@{
@@ -205,7 +239,11 @@ function Get-ProcessData($rangeFrom, $rangeTo) {
         }
     }
     # 마지막 부팅 전에 시작했는데 종료 기록이 없으면 재부팅 때 꺼진 것
-    $boot = try { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime } catch { $null }
+    $boot = $null
+    try {
+        $b = Read-EventLog 'System' "Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=12" $null $null -Newest
+        if ($b.Count -gt 0) { $boot = $b[0].TimeCreated }
+    } catch {}
     if ($boot) { foreach ($p in $list) { if (-not $p.End -and $p.Start -lt $boot) { $p.Lost = $true } } }
     # 하위 프로세스를 띄우는 프로그램 (크롬 등)
     $multi = @{}
@@ -215,10 +253,11 @@ function Get-ProcessData($rangeFrom, $rangeTo) {
 
 function Get-SystemData($rangeFrom, $rangeTo) {
     $out = New-Object System.Collections.Generic.List[object]
-    foreach ($s in $SystemEventDefs) {
-        Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName=$s.P; Id=$s.Id; StartTime=$rangeFrom; EndTime=$rangeTo} -ErrorAction SilentlyContinue | ForEach-Object {
-            $out.Add([pscustomobject]@{ Time = $_.TimeCreated; Text = $s.T; Event = $_ })
-        }
+    $cond = '(' + (($SystemEventDefs | ForEach-Object { "(Provider[@Name='$($_.P)'] and EventID=$($_.Id))" }) -join ' or ') + ')'
+    try { $evs = Read-EventLog 'System' $cond $rangeFrom $rangeTo } catch { $evs = @() }
+    foreach ($ev in $evs) {
+        $def = $SystemEventDefs | Where-Object { $_.P -eq $ev.ProviderName -and $_.Id -eq $ev.Id } | Select-Object -First 1
+        if ($def) { $out.Add([pscustomobject]@{ Time = $ev.TimeCreated; Text = $def.T; Event = $ev }) }
     }
     return $out
 }
@@ -299,7 +338,7 @@ for t, tr, title, url in con.execute(q, (lo, hi)):
 #  2. 걸러내기
 # ════════════════════════════════════════════════════════════
 
-function Test-NoiseExe([string]$exe) { return [bool]($NoiseExe | Where-Object { $_ -ieq $exe }) }
+function Test-NoiseExe([string]$exe) { return $NoiseSet.Contains($exe) }
 
 function Test-Included($p) {
     if ($Noise) { return $true }
@@ -371,7 +410,12 @@ function Show-Tree($proc, $orphans, $sys, $visits) {
     $byKey = $proc.ByKey
     function Find-Parent($c) {
         if (-not $byKey.ContainsKey($c.ParentKey)) { return $null }
-        $byKey[$c.ParentKey] | Where-Object { $_.Start -le $c.Start -and ($null -eq $_.End -or $_.End -ge $c.Start.AddSeconds(-1)) } | Select-Object -Last 1
+        $cands = $byKey[$c.ParentKey]
+        for ($i = $cands.Count - 1; $i -ge 0; $i--) {
+            $q = $cands[$i]
+            if ($q.Start -le $c.Start -and ($null -eq $q.End -or $q.End -ge $c.Start.AddSeconds(-1))) { return $q }
+        }
+        return $null
     }
     $targets = @($proc.List | Where-Object {
         (Test-Included $_) -and $_.Start -lt $to -and
@@ -487,15 +531,21 @@ $from = $script:Day.Date
 $to   = $from.AddDays(1)
 
 # 1. 수집
+Mark '시작'
 $procData = Get-ProcessData $from $to
+Mark "프로세스 $($procData.List.Count)개로 묶음"
 $sysData  = Get-SystemData $from $to
+Mark '시스템 이벤트 읽음'
 $webData  = if ($Web) { Get-WebData $from $to } else { @() }
+if ($Web) { Mark '크롬 방문 기록 읽음' }
 
 # 2. 걸러내기
 $orphanSel = Select-Orphans $procData.Orphans $procData.Multi
 $webSel    = if ($Web) { Select-Web $webData } else { @() }
 
 # 3. 보여 주기
+Mark '걸러냄'
 if ($Tree)    { Show-Tree $procData $orphanSel $sysData $webSel }
 elseif ($Raw) { Show-Raw  $procData $orphanSel $sysData $webSel }
 else          { Show-List $procData $orphanSel $sysData $webSel }
+Mark '출력 끝'
