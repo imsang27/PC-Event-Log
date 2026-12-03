@@ -1,5 +1,6 @@
 ﻿<#
   pclog — PC 이벤트 기록 보기
+  Copyright (c) 2026 imsang27 — MIT License (https://github.com/imsang27/PC-Event-Log)
   자세한 사용법: pclog help
 
   구조
