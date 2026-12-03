@@ -125,3 +125,9 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepAudit  # 감사 �
 ```
 
 `pclog` 명령, 바로가기, 설치된 스크립트를 지우고 감사 정책을 끕니다. 이미 쌓인 보안 로그와 실행 정책은 그대로 둡니다.
+
+## 라이선스
+
+[MIT License](LICENSE) © 2026 imsang27
+
+자유롭게 쓰고, 고치고, 배포할 수 있습니다. 다만 코드를 쓰거나 배포할 때는 **저작권 표시(`Copyright (c) 2026 imsang27`)와 라이선스 문구를 함께 남겨야** 합니다.
