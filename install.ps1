@@ -38,20 +38,32 @@ Write-Host "[2/5] 스크립트를 복사했습니다: $dst" -ForegroundColor Gre
 Set-ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
 Write-Host '[3/5] 실행 정책을 RemoteSigned (현재 사용자)로 설정했습니다.' -ForegroundColor Green
 
-# 5. pclog 명령 등록 (이미 있으면 건너뜀)
-if (-not (Test-Path $PROFILE)) { New-Item -ItemType File -Path $PROFILE -Force | Out-Null }
-if (Select-String -Path $PROFILE -Pattern 'function pclog' -Quiet) {
-    Write-Host '[4/5] pclog 명령이 이미 등록되어 있어 건너뜁니다.' -ForegroundColor DarkGray
-} else {
-    Add-Content $PROFILE @'
-
+# 5. pclog 명령 등록 (이미 있으면 새 내용으로 바꿈)
+$PclogFunction = @'
 function pclog {
     $script = "$env:USERPROFILE\Scripts\pc-events.ps1"
+    # -1 같은 음수 날짜는 powershell -File 에서 옵션 이름으로 읽히므로 -Date:-1 형태로 바꿔 넘깁니다.
+    $fwd = New-Object System.Collections.Generic.List[string]
+    foreach ($a in $args) {
+        $s = "$a"
+        if ($s -match '^[+-]\d+$') {
+            if ($fwd.Count -gt 0 -and $fwd[$fwd.Count - 1] -ieq '-Date') { $fwd[$fwd.Count - 1] = "-Date:$s" } else { $fwd.Add("-Date:$s") }
+        } else { $fwd.Add($s) }
+    }
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ($isAdmin) { & powershell -NoProfile -ExecutionPolicy Bypass -File $script @args }
-    else { Start-Process powershell -Verb RunAs -ArgumentList (@('-NoExit','-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$script`"") + $args) }
+    if ($isAdmin) { & powershell -NoProfile -ExecutionPolicy Bypass -File $script @fwd }
+    else { Start-Process powershell -Verb RunAs -ArgumentList (@('-NoExit','-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$script`"") + $fwd) }
 }
 '@
+if (-not (Test-Path $PROFILE)) { New-Item -ItemType File -Path $PROFILE -Force | Out-Null }
+$prof = Get-Content $PROFILE -Raw
+if ($null -eq $prof) { $prof = '' }
+if ($prof -match '(?ms)^function pclog \{.*?^\}') {
+    $prof = [regex]::Replace($prof, '(?ms)^function pclog \{.*?^\}', { param($m) $PclogFunction })
+    Set-Content $PROFILE $prof -Encoding UTF8
+    Write-Host "[4/5] PowerShell 프로필의 pclog 명령을 새 버전으로 바꿨습니다: $PROFILE" -ForegroundColor Green
+} else {
+    Add-Content $PROFILE ("`r`n" + $PclogFunction) -Encoding UTF8
     Write-Host "[4/5] PowerShell 프로필에 pclog 명령을 등록했습니다: $PROFILE" -ForegroundColor Green
 }
 

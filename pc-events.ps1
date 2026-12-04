@@ -196,7 +196,16 @@ function Get-EventFields($ev) {
 
 # 프로세스: 시작(4688)과 종료(4689)를 짝지어 "실행 한 번" 단위로 만듭니다.
 # PID 는 재사용되므로 "PID|파일이름" 키 아래에 인스턴스 목록으로 보관합니다.
+# 이벤트에서 필요한 값만 꺼내는 선택기 (전체 속성을 펼치는 $e.Properties 보다 빠름)
+$Sel4688 = New-Object System.Diagnostics.Eventing.Reader.EventLogPropertySelector(,[string[]]@(
+    "Event/EventData/Data[@Name='NewProcessId']", "Event/EventData/Data[@Name='NewProcessName']",
+    "Event/EventData/Data[@Name='ProcessId']",    "Event/EventData/Data[@Name='ParentProcessName']"))
+$Sel4689 = New-Object System.Diagnostics.Eventing.Reader.EventLogPropertySelector(,[string[]]@(
+    "Event/EventData/Data[@Name='ProcessId']",    "Event/EventData/Data[@Name='ProcessName']"))
+
 function Get-ProcessData($rangeFrom, $rangeTo) {
+    # 기본 범위에서 목록·원본 형식일 때는 목록에 있는 프로그램만 묶으면 되므로 나머지는 건너뜀
+    $narrow = -not ($All -or $Noise -or $Tree)
     $byKey = @{}; $list = New-Object System.Collections.Generic.List[object]
     $orphans = New-Object System.Collections.Generic.List[object]   # 시작 기록 없이 종료만 있는 것
     $n = 0
@@ -208,27 +217,34 @@ function Get-ProcessData($rangeFrom, $rangeTo) {
     }
     Mark "보안 로그 $($evs.Count)건 읽음"
     foreach ($e in $evs) {
-        $props = $e.Properties   # 매번 새로 만들어지므로 한 번만 꺼냄
         if ($e.Id -eq 4688) {
-            $path   = [string]$props[5].Value
+            $v      = $e.GetPropertyValues($Sel4688)
+            $path   = [string]$v[1]
+            if ($LabelCache.ContainsKey($path)) { $label = $LabelCache[$path] } else { $label = Get-ProgramLabel $path }
+            if ($narrow -and -not $label) { continue }
             $exe    = [IO.Path]::GetFileName($path)
-            $procId = [uint64]$props[4].Value
-            $ppath  = if ($props.Count -gt 13) { [string]$props[13].Value } else { '' }
+            $procId = [uint64]$v[0]
+            $ppath  = [string]$v[3]
             $pexe   = [IO.Path]::GetFileName($ppath)
             $key    = "$procId|$exe"
             $n++
             $p = [pscustomobject]@{
-                Id = "$key#$n"; Key = $key; ProcId = $procId; Exe = $exe; Path = $path; Label = (Get-ProgramLabel $path)
+                Id = "$key#$n"; Key = $key; ProcId = $procId; Exe = $exe; Path = $path; Label = $label
                 Start = $e.TimeCreated; End = $null; StartEvent = $e; EndEvent = $null
-                ParentKey = "$([uint64]$props[7].Value)|$pexe"; ParentExe = $pexe
-                IsChild = [bool]($ppath -and ($pexe -ieq $exe)); Lost = $false; Orphan = $false
+                ParentKey = "$([uint64]$v[2])|$pexe"; ParentExe = $pexe
+                IsChild = [bool]($ppath -and ($pexe -ieq $exe)); Lost = $false; Orphan = $false; Handoff = $false
             }
             if (-not $byKey.ContainsKey($key)) { $byKey[$key] = New-Object System.Collections.Generic.List[object] }
             $byKey[$key].Add($p); $list.Add($p)
         } else {
-            $path   = [string]$props[6].Value
+            $v      = $e.GetPropertyValues($Sel4689)
+            $path   = [string]$v[1]
+            if ($narrow) {
+                if ($LabelCache.ContainsKey($path)) { $label = $LabelCache[$path] } else { $label = Get-ProgramLabel $path }
+                if (-not $label) { continue }
+            }
             $exe    = [IO.Path]::GetFileName($path)
-            $key    = "$([uint64]$props[5].Value)|$exe"
+            $key    = "$([uint64]$v[0])|$exe"
             $open = $null
             if ($byKey.ContainsKey($key)) {
                 $cands = $byKey[$key]
@@ -239,7 +255,7 @@ function Get-ProcessData($rangeFrom, $rangeTo) {
                 $orphans.Add([pscustomobject]@{
                     Id = "orphan#$($orphans.Count)"; Key = $key; Exe = $exe; Path = $path; Label = (Get-ProgramLabel $path)
                     Start = $null; End = $e.TimeCreated; StartEvent = $null; EndEvent = $e
-                    IsChild = $false; Lost = $false; Orphan = $true
+                    IsChild = $false; Lost = $false; Orphan = $true; Handoff = $false
                 })
             }
         }
@@ -254,6 +270,25 @@ function Get-ProcessData($rangeFrom, $rangeTo) {
     # 하위 프로세스를 띄우는 프로그램 (크롬 등)
     $multi = @{}
     foreach ($p in $list) { if ($p.IsChild) { $multi[$p.Exe.ToLower()] = $true } }
+    # 넘겨주고 바로 꺼지는 실행: 크롬이 이미 켜져 있을 때 새 창을 열면 새 chrome.exe 가 잠깐 떴다가
+    # 기존 크롬에 일을 넘기고 꺼집니다. 같은 프로그램 본체가 이미 실행 중일 때 2초 안에 꺼진 것은 숨깁니다.
+    # (목록에 있는 프로그램만 검사해서 git 처럼 수천 번 뜨는 프로그램 때문에 느려지지 않게 함)
+    $mains = @{}
+    foreach ($p in $list) {
+        if ($p.Label -and -not $p.IsChild) {
+            $k = $p.Exe.ToLower()
+            if (-not $mains.ContainsKey($k)) { $mains[$k] = New-Object System.Collections.Generic.List[object] }
+            $mains[$k].Add($p)
+        }
+    }
+    foreach ($grp in $mains.Values) {
+        foreach ($p in $grp) {
+            if (-not $p.End -or ($p.End - $p.Start).TotalSeconds -gt 2) { continue }
+            foreach ($o in $grp) {
+                if ($o -ne $p -and $o.Start -lt $p.Start -and ($null -eq $o.End -or $o.End -ge $p.End)) { $p.Handoff = $true; break }
+            }
+        }
+    }
     return @{ ByKey = $byKey; List = $list; Orphans = $orphans; Multi = $multi }
 }
 
@@ -331,7 +366,7 @@ for t, tr, title, url in con.execute(q, (lo, hi)):
                 $out.Add([pscustomobject]@{
                     Time = [datetime]::FromFileTime([int64]$f[0] * 10); VisitTime = $f[0]; Transition = [int64]$f[1]
                     Title = $f[2]; Url = $f[3]; Profile = $db.Directory.Name
-                    Text = if ($title) { "$tag $title — $site" } else { "$tag $site" }
+                    Text = if ($title) { "$tag $title - $site" } else { "$tag $site" }
                 })
             }
             Remove-Item $copy -Force -ErrorAction SilentlyContinue
@@ -348,7 +383,7 @@ function Test-NoiseExe([string]$exe) { return $NoiseSet.Contains($exe) }
 
 function Test-Included($p) {
     if ($Noise) { return $true }
-    if ($p.IsChild) { return $false }
+    if ($p.IsChild -or $p.Handoff) { return $false }
     if ($p.Label) { return $true }
     if ($All -and -not (Test-NoiseExe $p.Exe)) { return $true }
     return $false
