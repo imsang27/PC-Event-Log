@@ -117,7 +117,13 @@ function Show-Help {
     Write-Host '  -Timing 을 붙이면 단계별로 걸린 시간을 보여 줍니다.'
 }
 
+# 날짜는 항상 "이 PC의 현지 시각"으로 표시해 둡니다. 표시가 없으면(Unspecified)
+# ToFileTimeUtc 같은 함수가 UTC로 취급해서 크롬 기록 범위가 시차만큼 밀립니다.
 function Resolve-Day([string]$t) {
+    return [datetime]::SpecifyKind((Resolve-DayCore $t).Date, [DateTimeKind]::Local)
+}
+
+function Resolve-DayCore([string]$t) {
     $today = (Get-Date).Date
     if ([string]::IsNullOrWhiteSpace($t)) { return $today }
     $t = $t.Trim()
